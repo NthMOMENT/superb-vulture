@@ -5,6 +5,12 @@ workflow, with a RISC Zero ZK uniqueness proof gating every liquidation so two k
 liquidate the same position can't both succeed — see [ZK uniqueness layer](#zk-uniqueness-layer-maat-rule-1)
 below.
 
+**Status:** contracts, ZK circuit, and Python agent are built and tested (21 Foundry tests +
+independent cross-checks of the circuit's hash math); the full ZK-gated stack is deployed and
+wired correctly on Sepolia (see [Live testnet demo](#live-testnet-demo-sepolia)). Still open: a
+real Groth16 proof (dev-mode-only so far — needs Docker/Bonsai), the actual KeeperHub-triggered
+transaction against this deployment, and the demo video.
+
 ## Contracts
 
 - **`src/SuperbVulture.sol`** — the mainnet-targeted implementation. `POOL`,
@@ -48,8 +54,8 @@ Two keepers can race to liquidate the same undercollateralized position. A plain
 `mapping(bytes32 => bool)` guard would already make a double liquidation impossible — the ZK
 layer here isn't a stronger safety property than that, it's what actually gets exercised:
 
-- **`circuits/rule1-liquidation-uniqueness`** — a RISC Zero guest (adapted from
-  [Maat](https://github.com/) Rule 1, originally an invoice-uniqueness circuit) that takes
+- **`circuits/rule1-liquidation-uniqueness`** — a RISC Zero guest (adapted from an internal
+  Maat "Rule 1" circuit, originally built for invoice uniqueness) that takes
   `(borrower, collateralAsset, debtAsset, chainId)` plus an off-chain-supplied history of prior
   registrations, and commits `(positionHash, isUnique, registrySnapshotHash)` to its journal as a
   plain `abi.encode(bytes32, bool, bytes32)` byte layout (not risc0's default serde journal
@@ -247,7 +253,7 @@ ADDRESSES_PROVIDER=0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e \
 
 (`0x2f39...` above is Aave V3's mainnet `PoolAddressesProvider` — swap for the target chain's
 address before deploying elsewhere; e.g. Sepolia's is `0x012bAC54348C0E635dCAc9D5FB99f06F24136C9A`.
-`0x9258...` is RISC Zero's verifier router on Sepolia — see `lib/risc0-ethereum/contracts/deployment.toml`
+`0x925d...` is RISC Zero's verifier router on Sepolia — see `lib/risc0-ethereum/contracts/deployment.toml`
 for other networks.)
 
 For a self-contained testnet demo that doesn't depend on a real Aave market having a
