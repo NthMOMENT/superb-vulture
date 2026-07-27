@@ -104,9 +104,12 @@ fn main() -> Result<()> {
     let env = ExecutorEnv::builder().write(&input)?.build()?;
     // Groth16 is the receipt kind actually verifiable on-chain (small, constant-size SNARK);
     // the default `ProverOpts` would instead produce a Composite (STARK) receipt, which
-    // `receipt.verify()` below accepts locally but MaatVerifier's on-chain router cannot.
-    // Requesting Groth16 requires Docker (risczero/risc0-groth16-prover) unless RISC0_DEV_MODE
-    // is set, in which case a fake receipt is produced regardless of the requested kind.
+    // `receipt.verify()` below accepts locally but MaatVerifier's on-chain router cannot — RISC
+    // Zero has no on-chain STARK/succinct verifier for Ethereum, Groth16 wrapping is mandatory.
+    // Requesting Groth16 without the `cuda` feature requires Docker
+    // (risczero/risc0-groth16-prover); with `cuda` enabled (see host/Cargo.toml), it instead
+    // runs natively via risc0-groth16-sys on an NVIDIA GPU, no Docker needed. Under
+    // RISC0_DEV_MODE a fake receipt is produced either way, regardless of the requested kind.
     let receipt = default_prover()
         .prove_with_opts(env, LIQUIDATION_GUEST_ELF, &ProverOpts::groth16())?
         .receipt;
