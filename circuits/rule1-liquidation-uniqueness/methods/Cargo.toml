@@ -1,0 +1,11 @@
+[package]
+name = "methods"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+risc0-build = { version = "^3.0.6" }
+risc0-build-ethereum = { path = "../../../lib/risc0-ethereum/build" }
+
+[package.metadata.risc0]
+methods = ["guest"]

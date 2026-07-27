@@ -5,6 +5,7 @@ import {FlashLoanSimpleReceiverBase} from "aave-v3-core/contracts/flashloan/base
 import {IPoolAddressesProvider} from "aave-v3-core/contracts/interfaces/IPoolAddressesProvider.sol";
 import {IPool} from "aave-v3-core/contracts/interfaces/IPool.sol";
 import {IERC20} from "aave-v3-core/contracts/dependencies/openzeppelin/contracts/IERC20.sol";
+import {MaatVerifier} from "./MaatVerifier.sol";
 
 /// @notice Executes Aave V3 liquidations funded by a same-tx flash loan of the debt asset.
 /// @dev Designed to be called by a KeeperHub workflow: the keeper watches health factors
@@ -15,6 +16,10 @@ contract AaveLiquidator is FlashLoanSimpleReceiverBase {
     error Unauthorized();
 
     address public immutable owner;
+
+    /// @notice Verifies the Rule 1 ZK uniqueness proof and registers the position hash before
+    ///         any flash loan is taken, blocking double-liquidation races (see MaatVerifier).
+    MaatVerifier public immutable MAAT_VERIFIER;
 
     /// @param collateralAsset Asset seized from the borrower.
     /// @param debtAsset Asset repaid on the borrower's behalf (also the flash-loaned asset).
@@ -46,8 +51,11 @@ contract AaveLiquidator is FlashLoanSimpleReceiverBase {
         uint256 profit
     );
 
-    constructor(address addressesProvider, address owner_) FlashLoanSimpleReceiverBase(IPoolAddressesProvider(addressesProvider)) {
+    constructor(address addressesProvider, address owner_, address maatVerifier_)
+        FlashLoanSimpleReceiverBase(IPoolAddressesProvider(addressesProvider))
+    {
         owner = owner_;
+        MAAT_VERIFIER = MaatVerifier(maatVerifier_);
     }
 
     modifier onlyOwner() {
@@ -56,8 +64,17 @@ contract AaveLiquidator is FlashLoanSimpleReceiverBase {
     }
 
     /// @notice Entry point for the keeper. Kicks off a flash loan of `debtAsset` and performs
-    ///         the liquidation in the `executeOperation` callback.
-    function liquidate(LiquidationParams calldata params) external onlyOwner {
+    ///         the liquidation in the `executeOperation` callback. Reverts if the ZK uniqueness
+    ///         proof is invalid or this position has already been liquidated.
+    /// @param proofSeal Groth16 proof bytes from the Rule 1 liquidation-uniqueness circuit.
+    /// @param proofJournal Journal bytes committed by the same proof (position hash, uniqueness
+    ///        flag, registry snapshot hash) — see MaatVerifier.verifyAndRegister.
+    function liquidate(LiquidationParams calldata params, bytes calldata proofSeal, bytes calldata proofJournal)
+        external
+        onlyOwner
+    {
+        MAAT_VERIFIER.verifyAndRegister(params.user, params.collateralAsset, params.debtAsset, proofSeal, proofJournal);
+
         POOL.flashLoanSimple({
             receiverAddress: address(this),
             asset: params.debtAsset,

@@ -3,11 +3,22 @@ pragma solidity ^0.8.20;
 
 import {Test, console} from "forge-std/Test.sol";
 import {SuperbVulture} from "../src/SuperbVulture.sol";
+import {LiquidationRegistry} from "../src/LiquidationRegistry.sol";
+import {MaatVerifier} from "../src/MaatVerifier.sol";
+import {IRiscZeroVerifier, Receipt} from "risc0-ethereum/IRiscZeroVerifier.sol";
 import {IPool} from "aave-v3-core/contracts/interfaces/IPool.sol";
 import {IPoolAddressesProvider} from "aave-v3-core/contracts/interfaces/IPoolAddressesProvider.sol";
 import {IPriceOracleGetter} from "aave-v3-core/contracts/interfaces/IPriceOracleGetter.sol";
 import {DataTypes} from "aave-v3-core/contracts/protocol/libraries/types/DataTypes.sol";
 import {IERC20} from "openzeppelin-contracts/contracts/token/ERC20/IERC20.sol";
+
+/// @dev Accepts any seal unconditionally, so these tests exercise MaatVerifier/SuperbVulture
+///      wiring (position-hash binding, uniqueness, registry snapshot) without needing a genuine
+///      Groth16 proof from the Rule 1 circuit.
+contract MockRiscZeroVerifier is IRiscZeroVerifier {
+    function verify(bytes calldata, bytes32, bytes32) external pure override {}
+    function verifyIntegrity(Receipt calldata) external pure override {}
+}
 
 /// @dev Mainnet fork tests for SuperbVulture. Requires network access; pinned to a fixed
 ///      block for reproducibility. Override the RPC with MAINNET_RPC_URL if the default
@@ -33,7 +44,40 @@ contract SuperbVultureTest is Test {
     }
 
     function setUp() public {
-        liquidator = new SuperbVulture(owner);
+        liquidator = _deployLiquidator();
+    }
+
+    /// @dev Deploys a fresh LiquidationRegistry + mock RISC Zero verifier + MaatVerifier +
+    ///      SuperbVulture and wires them together. Used both in setUp() and inside fork tests
+    ///      (which run on a separate, freshly-forked EVM state where setUp()'s deployments
+    ///      don't exist).
+    function _deployLiquidator() internal returns (SuperbVulture) {
+        LiquidationRegistry registry = new LiquidationRegistry(owner);
+        MockRiscZeroVerifier mockVerifier = new MockRiscZeroVerifier();
+        MaatVerifier maatVerifier = new MaatVerifier(owner, address(mockVerifier), bytes32(uint256(1)), address(registry));
+
+        vm.prank(owner);
+        registry.setVerifier(address(maatVerifier));
+
+        SuperbVulture liq = new SuperbVulture(owner, address(maatVerifier));
+
+        vm.prank(owner);
+        maatVerifier.setExecutor(address(liq));
+
+        return liq;
+    }
+
+    /// @dev Builds a journal that MaatVerifier accepts as the first-ever liquidation of this
+    ///      position (registry snapshot hash 0x00 = a fresh, empty LiquidationRegistry). Seal is
+    ///      empty since MockRiscZeroVerifier accepts any seal unconditionally.
+    function _buildProof(address borrower_, address collateralAsset, address debtAsset)
+        internal
+        view
+        returns (bytes memory seal, bytes memory journal)
+    {
+        bytes32 positionHash = keccak256(abi.encodePacked(borrower_, collateralAsset, debtAsset, block.chainid));
+        seal = "";
+        journal = abi.encode(positionHash, true, bytes32(0));
     }
 
     // ---------------------------------------------------------------------
@@ -73,7 +117,7 @@ contract SuperbVultureTest is Test {
 
         vm.prank(stranger);
         vm.expectRevert(SuperbVulture.Unauthorized.selector);
-        liquidator.executeLiquidation(params);
+        liquidator.executeLiquidation(params, "", "");
     }
 
     // ---------------------------------------------------------------------
@@ -114,7 +158,7 @@ contract SuperbVultureTest is Test {
 
     function test_ProfitableLiquidation_Fork() public {
         _fork();
-        liquidator = new SuperbVulture(owner);
+        liquidator = _deployLiquidator();
 
         uint256 debtBalance = _createLiquidatablePosition();
         uint256 debtToCover = debtBalance / 2; // respect Aave's close-factor cap
@@ -128,8 +172,10 @@ contract SuperbVultureTest is Test {
             minProfit: 1e6 // require at least 1 USDC of profit
         });
 
+        (bytes memory seal, bytes memory journal) = _buildProof(borrower, WETH, USDC);
+
         vm.prank(owner);
-        liquidator.executeLiquidation(params);
+        liquidator.executeLiquidation(params, seal, journal);
 
         uint256 profit = IERC20(USDC).balanceOf(address(liquidator));
         assertGt(profit, 1e6, "liquidation did not yield expected minimum profit");
@@ -141,7 +187,7 @@ contract SuperbVultureTest is Test {
 
     function test_RevertsOnUnprofitableLiquidation_Fork() public {
         _fork();
-        liquidator = new SuperbVulture(owner);
+        liquidator = _deployLiquidator();
 
         uint256 debtBalance = _createLiquidatablePosition();
         uint256 debtToCover = debtBalance / 2;
@@ -155,8 +201,10 @@ contract SuperbVultureTest is Test {
             minProfit: 1_000_000e6 // demand far more profit than any liquidation bonus can yield
         });
 
+        (bytes memory seal, bytes memory journal) = _buildProof(borrower, WETH, USDC);
+
         vm.prank(owner);
         vm.expectRevert(); // UnprofitableLiquidation(amountOut, amountOwed) — dynamic amounts
-        liquidator.executeLiquidation(params);
+        liquidator.executeLiquidation(params, seal, journal);
     }
 }

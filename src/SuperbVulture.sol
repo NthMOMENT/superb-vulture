@@ -7,6 +7,7 @@ import {IPoolAddressesProvider} from "aave-v3-core/contracts/interfaces/IPoolAdd
 import {IERC20} from "openzeppelin-contracts/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "openzeppelin-contracts/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "openzeppelin-contracts/contracts/utils/ReentrancyGuard.sol";
+import {MaatVerifier} from "./MaatVerifier.sol";
 
 interface ISwapRouter {
     struct ExactInputSingleParams {
@@ -50,6 +51,10 @@ contract SuperbVulture is IFlashLoanSimpleReceiver, ReentrancyGuard {
 
     address public immutable owner;
 
+    /// @notice Verifies the Rule 1 ZK uniqueness proof and registers the position hash before
+    ///         any flash loan is taken, blocking double-liquidation races (see MaatVerifier).
+    MaatVerifier public immutable MAAT_VERIFIER;
+
     /// @param borrower Address of the undercollateralized Aave user being liquidated.
     /// @param debtAsset Asset borrowed by `borrower`, repaid by this contract (and flash-loaned).
     /// @param collateralAsset Asset seized from `borrower` as a result of the liquidation.
@@ -79,8 +84,9 @@ contract SuperbVulture is IFlashLoanSimpleReceiver, ReentrancyGuard {
 
     event ProfitWithdrawn(address indexed token, address indexed to, uint256 amount);
 
-    constructor(address owner_) {
+    constructor(address owner_, address maatVerifier_) {
         owner = owner_;
+        MAAT_VERIFIER = MaatVerifier(maatVerifier_);
     }
 
     modifier onlyOwner() {
@@ -89,12 +95,22 @@ contract SuperbVulture is IFlashLoanSimpleReceiver, ReentrancyGuard {
     }
 
     /// @notice Triggers a flash-loan-funded liquidation. Reverts atomically if the swapped
-    ///         collateral doesn't cover the flash loan plus `minProfit`.
+    ///         collateral doesn't cover the flash loan plus `minProfit`, or if the ZK uniqueness
+    ///         proof is invalid or this position has already been liquidated.
     /// @dev Guarded for the whole liquidation flow: Aave calls back into `executeOperation`
     ///      synchronously within this same call, so the callback is intentionally left
     ///      unguarded by `nonReentrant` itself (it would deadlock against this same lock) and
     ///      instead relies on the pool/initiator checks below for its own authorization.
-    function executeLiquidation(LiquidationParams calldata params) external onlyOwner nonReentrant {
+    /// @param proofSeal Groth16 proof bytes from the Rule 1 liquidation-uniqueness circuit.
+    /// @param proofJournal Journal bytes committed by the same proof (position hash, uniqueness
+    ///        flag, registry snapshot hash) — see MaatVerifier.verifyAndRegister.
+    function executeLiquidation(LiquidationParams calldata params, bytes calldata proofSeal, bytes calldata proofJournal)
+        external
+        onlyOwner
+        nonReentrant
+    {
+        MAAT_VERIFIER.verifyAndRegister(params.borrower, params.collateralAsset, params.debtAsset, proofSeal, proofJournal);
+
         POOL.flashLoanSimple({
             receiverAddress: address(this),
             asset: params.debtAsset,

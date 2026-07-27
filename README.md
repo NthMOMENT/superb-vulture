@@ -1,6 +1,9 @@
 # superb-vulture
 
-Aave V3 liquidation executor, built to be triggered by a [KeeperHub](https://keeperhub.xyz) workflow.
+Aave V3 liquidation executor, built to be triggered by a [KeeperHub](https://keeperhub.xyz)
+workflow, with a RISC Zero ZK uniqueness proof gating every liquidation so two keepers racing to
+liquidate the same position can't both succeed — see [ZK uniqueness layer](#zk-uniqueness-layer-maat-rule-1)
+below.
 
 ## Contracts
 
@@ -39,44 +42,92 @@ Both follow the same core design:
   the post-swap `minProfit` check, which reverts (and unwinds the flash loan) if the trade came
   back short.
 
+## ZK uniqueness layer (Maat Rule 1)
+
+Two keepers can race to liquidate the same undercollateralized position. A plain
+`mapping(bytes32 => bool)` guard would already make a double liquidation impossible — the ZK
+layer here isn't a stronger safety property than that, it's what actually gets exercised:
+
+- **`circuits/rule1-liquidation-uniqueness`** — a RISC Zero guest (adapted from
+  [Maat](https://github.com/) Rule 1, originally an invoice-uniqueness circuit) that takes
+  `(borrower, collateralAsset, debtAsset, chainId)` plus an off-chain-supplied history of prior
+  registrations, and commits `(positionHash, isUnique, registrySnapshotHash)` to its journal as a
+  plain `abi.encode(bytes32, bool, bytes32)` byte layout (not risc0's default serde journal
+  format) so Solidity can decode it directly. `positionHash` is
+  `keccak256(abi.encodePacked(borrower, collateralAsset, debtAsset, chainId))` — independently
+  reproducible on-chain. `registrySnapshotHash` is a rolling hash-chain accumulator
+  (`acc_i = keccak256(acc_{i-1} || entry_i)`), not a hash of the flat list, so a contract can
+  check it against current state in O(1) rather than needing the whole history on-chain.
+- **`src/LiquidationRegistry.sol`** — stores `liquidated[positionHash]` plus that same
+  accumulator as a single `registryHash` slot, updated by the one authorized `verifier`
+  (MaatVerifier) on each registration.
+- **`src/MaatVerifier.sol`** — wraps RISC Zero's official on-chain verifier *router* (not a
+  pinned verifier version, so this contract doesn't need redeploying as RISC Zero rotates
+  Groth16 verifier versions), recomputes `positionHash` from the actual call arguments (binding
+  the proof to this specific liquidation instead of trusting the journal blindly), and checks
+  `registrySnapshotHash == registry.registryHash()` — the check that actually blocks the race: a
+  proof built against a stale snapshot (i.e. someone else registered a liquidation after the
+  proof was generated) reverts, forcing a fresh proof against current state.
+
+`SuperbVulture.executeLiquidation` and `AaveLiquidator.liquidate` both take the proof (`seal`,
+`journal`) and call `MaatVerifier.verifyAndRegister` before taking the flash loan; see
+`test/MaatVerifier.t.sol` for the adversarial cases (mismatched position hash, non-unique,
+stale snapshot, and the double-liquidation race itself).
+
+**Getting an on-chain-verifiable proof requires Docker (for RISC Zero's local
+`stark2snark` Groth16 step) or Bonsai** — this dev machine has neither, so proofs generated here
+are dev-mode/Composite-receipt only (see `circuits/rule1-liquidation-uniqueness/host`, which
+warns loudly via `receipt_kind` when a proof isn't real Groth16). Real proving for the actual
+demo transaction runs on a RunPod RTX 4090 box (Docker + CUDA).
+
 ## KeeperHub integration
 
 1. Deploy the liquidator (see below) with `owner` set to the address KeeperHub's wallet
-   integration will sign from.
+   integration will sign from, and wired to a deployed `MaatVerifier` (see above).
 2. In KeeperHub, build a workflow that:
-   - Polls Aave V3 users below health factor 1 (custom condition / subgraph action).
+   - Polls Aave V3 users below health factor 1 (custom condition / subgraph action) — or, for
+     the demo deployment below, targets the mock Aave surface directly.
    - For each candidate, computes `debtToCover` (respecting Aave's close factor) and, for
      `AaveLiquidator`, fetches fresh swap calldata from an aggregator (`SuperbVulture` only
      needs a Uniswap V3 fee tier, no off-chain calldata).
+   - Generates the Rule 1 ZK proof for the position (see `agent/liquidator_agent.py`).
    - Calls `execute_contract_call` / `execute_protocol_action` against `executeLiquidation(...)`
-     (`SuperbVulture`) or `liquidate(...)` (`AaveLiquidator`) on the deployed address.
+     (`SuperbVulture`) or `liquidate(...)` (`AaveLiquidator`) on the deployed address, passing
+     the proof's `seal` and `journal` alongside the liquidation params.
 3. Set the min-profit param generously above expected gas cost — the tx reverts rather than
-   executing at a loss, which is the main safety rail here.
+   executing at a loss, which is the main safety rail on the liquidation-profitability side.
 
 Only the `owner` address can trigger a liquidation or withdraw profit, so scope KeeperHub's
 wallet integration to that key and nothing else needs on-chain allowlisting.
 
 ### Live testnet demo (Sepolia)
 
-For the KeeperHub Agents Onchain hackathon submission, `AaveLiquidator` is deployed to Sepolia
-against a small mock Aave surface (`test/mocks/MockAave.sol`: `MockPool` +
-`MockAddressesProvider` + two `MockERC20`s) rather than the real Aave V3 Sepolia market. The
-real market's oracles/interest accrual aren't ours to control, so there's no reliable way to
-get a genuinely undercollateralized position onto it before a submission deadline;
-`MockPool.liquidationCall` always succeeds regardless of the `user` argument, so KeeperHub has
-a real, revert-free liquidation call to trigger on demand. Deployed via
+For the KeeperHub Agents Onchain hackathon submission, `AaveLiquidator` (now ZK-gated via
+`MaatVerifier`) is deployed to Sepolia against a small mock Aave surface (`test/mocks/MockAave.sol`:
+`MockPool` + `MockAddressesProvider` + two `MockERC20`s) rather than the real Aave V3 Sepolia
+market. The real market's oracles/interest accrual aren't ours to control, so there's no
+reliable way to get a genuinely undercollateralized position onto it before a submission
+deadline; `MockPool.liquidationCall` always succeeds regardless of the `user` argument, so
+KeeperHub has a real, revert-free liquidation call to trigger on demand. Deployed via
 `script/DeployMockDemo.s.sol`.
 
 | Contract | Address |
 |---|---|
-| `AaveLiquidator` | `0xd159e836f3Cd24590aa84b6c160dFC18A17E75Ef` |
-| `MockPool` | `0x400A2F8a06b6a176Cc1fC27fdA42414FB1C7d30F` |
-| `MockAddressesProvider` | `0x3236a92fe4c8DDC1211b0dB403298a962a779808` |
-| `DEMO_DEBT` (MockERC20) | `0xADE871D1791435B6a028EEE17103aee1372cf270` |
-| `DEMO_COLLATERAL` (MockERC20) | `0x08527B8c339216f6842eb5a6e7806217a6c3c470` |
+| `AaveLiquidator` | `0x7989920E2E39De0A760087B214c3f3ba731a2FfC` |
+| `MaatVerifier` | `0x3E6C12e32635BfF933D1BfBf604BaE12f8B11CA3` |
+| `LiquidationRegistry` | `0x8196aF634eE42e53DBF13E964fBeDE2949d03dAD` |
+| `MockPool` | `0xe83092a5AD52901fCFB3Ac745E689a80A62b7e3C` |
+| `MockAddressesProvider` | `0x21fb4Ff7Cf7Ae211bdb8Ff428D6AA7336Ee5f175` |
+| `DEMO_DEBT` (MockERC20) | `0x5E4845124051175cF1159d41FC61706238a659B3` |
+| `DEMO_COLLATERAL` (MockERC20) | `0xE3B703C6D3176a3Db5306E548Eb48b47AfbD8F62` |
 
-`owner` is the KeeperHub-provisioned Turnkey wallet address for this project, so KeeperHub's
-own wallet is the only account that can call `liquidate`/`sweep` on this deployment.
+`MaatVerifier.RISC0_VERIFIER` points at RISC Zero's official verifier router on Sepolia
+(`0x925d8331ddc0a1F0d96E68CF073DFE1d92b69187`); `owner` is the KeeperHub-provisioned Turnkey
+wallet address for this project, so KeeperHub's own wallet is the only account that can call
+`liquidate`/`sweep` on this deployment. Full wiring (`AaveLiquidator.owner`,
+`AaveLiquidator.MAAT_VERIFIER`, `MaatVerifier.executor`, `MaatVerifier.RISC0_VERIFIER`,
+`MaatVerifier.IMAGE_ID`, `LiquidationRegistry.verifier`) verified on-chain via `cast call` after
+deployment.
 
 **KeeperHub workflow setup:**
 
@@ -85,31 +136,65 @@ own wallet is the only account that can call `liquidate`/`sweep` on this deploym
    little Sepolia ETH so it can pay gas.
 2. New Workflow → add a **Manual** trigger node (swap for Schedule/Webhook/Event once past the
    initial demo run).
-3. Add a **Web3** action node connected to the trigger:
+3. Generate the ZK proof for the position — `python agent/liquidator_agent.py --demo --dry-run`
+   prints the exact `seal`/`journal` to pass into the next step (see
+   [Python agent](#python-agent) below). A real (Groth16, on-chain-verifiable) proof needs
+   Docker or Bonsai, not just dev mode — see [ZK uniqueness layer](#zk-uniqueness-layer-maat-rule-1).
+4. Add a **Web3** action node connected to the trigger:
    - Network: Sepolia
-   - Contract address: `0xd159e836f3Cd24590aa84b6c160dFC18A17E75Ef` (`AaveLiquidator`)
-   - Function: `liquidate((address,address,address,uint256,uint256,address,bytes))`
-   - Params (`LiquidationParams` tuple):
-     - `collateralAsset`: `0xADE871D1791435B6a028EEE17103aee1372cf270`
-     - `debtAsset`: `0xADE871D1791435B6a028EEE17103aee1372cf270` (same asset as collateral —
-       skips the swap leg entirely; profit comes from the mock's 5% liquidation bonus vs its
-       0.09% flash-loan premium)
-     - `user`: any placeholder address — the mock ignores it
-     - `debtToCover`: `1000000000000000000000` (1000e18)
-     - `minProfit`: `1`
-     - `swapTarget`: `0x0000000000000000000000000000000000000000`
-     - `swapCalldata`: `0x`
+   - Contract address: `0x7989920E2E39De0A760087B214c3f3ba731a2FfC` (`AaveLiquidator`)
+   - Function: `liquidate((address,address,address,uint256,uint256,address,bytes),bytes,bytes)`
+   - Params:
+     - `LiquidationParams` tuple:
+       - `collateralAsset`: `0x5E4845124051175cF1159d41FC61706238a659B3`
+       - `debtAsset`: `0x5E4845124051175cF1159d41FC61706238a659B3` (same asset as collateral —
+         skips the swap leg entirely; profit comes from the mock's 5% liquidation bonus vs its
+         0.09% flash-loan premium)
+       - `user`: any placeholder address — the mock ignores it, but it must match whatever
+         `borrower` the proof was generated for (MaatVerifier binds the two together)
+       - `debtToCover`: `5000000000`
+       - `minProfit`: `1`
+       - `swapTarget`: `0x0000000000000000000000000000000000000000`
+       - `swapCalldata`: `0x`
+     - `proofSeal`: from the agent's proof output
+     - `proofJournal`: from the agent's proof output
    - Wallet: the Turnkey wallet from step 1
-4. Click **Run** to execute manually and confirm the transaction on
+5. Click **Run** to execute manually and confirm the transaction on
    [Sepolia Etherscan](https://sepolia.etherscan.io).
 
-**Result — successful KeeperHub-triggered liquidation:**
+**Status:** the addresses and wiring above are live and verified on-chain; the actual
+KeeperHub-triggered transaction (with a real Groth16 proof generated on the RunPod GPU box) is
+still pending as of this writing. An earlier, pre-ZK version of this deployment (plain
+`AaveLiquidator`, no `MaatVerifier`) was exercised end-to-end through KeeperHub successfully —
+see git history for that transaction — but it predates this ZK layer and doesn't reflect the
+current contracts.
 
-- Transaction: [`0xffb7afea31e8eba74040892ede76b36c1d29d29b56b2f4d16e159d5d8a0cde08`](https://sepolia.etherscan.io/tx/0xffb7afea31e8eba74040892ede76b36c1d29d29b56b2f4d16e159d5d8a0cde08)
-- Gas used: `188220` (sponsored by KeeperHub)
-- `Liquidated` event emitted by `AaveLiquidator`: `debtCovered = 5,000,000,000`,
-  `collateralSeized = 5,250,000,000`, `profit = 245,500,000` (5% bonus minus the mock's 0.09%
-  flash-loan premium)
+## Python agent
+
+`agent/liquidator_agent.py` watches Aave V3 health factors, generates the Rule 1 ZK proof for a
+candidate liquidation, and submits it through KeeperHub's MCP server. See
+`agent/.env.example` for configuration.
+
+```shell
+pip install -r agent/requirements.txt
+
+# Guaranteed-to-work demo path against the mock Aave surface above:
+python agent/liquidator_agent.py --demo \
+  --demo-borrower 0x6f6737d935bB2Ace342C454da4102dfa1b724EC8 \
+  --demo-collateral 0x5E4845124051175cF1159d41FC61706238a659B3 \
+  --demo-debt 0x5E4845124051175cF1159d41FC61706238a659B3 \
+  --dry-run   # drop this flag to actually submit via KeeperHub
+```
+
+Real (health-factor-driven) monitoring mode polls `WATCHLIST` addresses against
+`AAVE_POOL_ADDRESS` (defaults to Sepolia's real Aave V3 pool,
+`0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951`) but does not yet resolve which collateral/debt
+asset pair to liquidate for a real position — that needs walking the user's reserve
+configuration (`getUserConfiguration`/`getUserReserveData`), which is future work beyond what
+the demo requires. The KeeperHub MCP integration (`execute_contract_call`, documented fields
+`network`/`contractAddress`/`abi`/`abiFunction`/`functionArgs`) hasn't been exercised against a
+live KeeperHub connection in this environment; the agent lists tools and prints the real
+`execute_contract_call` input schema at runtime so a field-name mismatch is immediately visible.
 
 ## Development
 
@@ -126,7 +211,9 @@ fork/RPC needed. `SuperbVulture`'s access-control tests (fake pool callback, fak
 initiator, unauthorized trigger) are also mock/fork-free, but its two liquidation-scenario
 tests fork Ethereum mainnet at a pinned block, build a real undercollateralized WETH/USDC
 position (supply WETH, borrow USDC near max LTV, warp time until interest pushes health
-factor below 1), and execute a real `liquidationCall` + Uniswap V3 swap:
+factor below 1), and execute a real `liquidationCall` + Uniswap V3 swap. `test/MaatVerifier.t.sol`
+covers the ZK-gating logic itself against a mock RISC Zero verifier — mismatched position hash,
+non-unique, stale registry snapshot, and the double-liquidation race:
 
 ```shell
 forge test -vv
@@ -141,17 +228,27 @@ MAINNET_RPC_URL=<your_archive_rpc_url> forge test --match-path test/SuperbVultur
 
 ### Deploy
 
-Requires `ADDRESSES_PROVIDER` (Aave V3 `PoolAddressesProvider` for the target network) and
-optionally `OWNER` (defaults to the deployer):
+Both deploy scripts now also deploy `LiquidationRegistry` + `MaatVerifier` and wire everything
+together (see [ZK uniqueness layer](#zk-uniqueness-layer-maat-rule-1)). They need
+`RISC0_VERIFIER` — RISC Zero's official verifier *router* address for the target network (not
+a specific pinned verifier version) — in addition to whatever else each script requires. The
+Rule 1 guest's image ID is read from the auto-generated `src/ImageID.sol`
+(`cd circuits/rule1-liquidation-uniqueness && cargo build` regenerates it), not an env var, so
+rebuild the circuit first if its source has changed.
+
+`Deploy.s.sol` targets a real Aave V3 market — requires `ADDRESSES_PROVIDER` (its
+`PoolAddressesProvider`) and optionally `OWNER` (defaults to the deployer):
 
 ```shell
 ADDRESSES_PROVIDER=0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e \
+  RISC0_VERIFIER=0x925d8331ddc0a1F0d96E68CF073DFE1d92b69187 \
   forge script script/Deploy.s.sol:Deploy --rpc-url <rpc_url> --private-key <key> --broadcast
 ```
 
-(`0x2f39...` above is Aave V3's mainnet `PoolAddressesProvider` — swap for the target
-chain's address before deploying elsewhere; e.g. Sepolia's is
-`0x012bAC54348C0E635dCAc9D5FB99f06F24136C9A`.)
+(`0x2f39...` above is Aave V3's mainnet `PoolAddressesProvider` — swap for the target chain's
+address before deploying elsewhere; e.g. Sepolia's is `0x012bAC54348C0E635dCAc9D5FB99f06F24136C9A`.
+`0x9258...` is RISC Zero's verifier router on Sepolia — see `lib/risc0-ethereum/contracts/deployment.toml`
+for other networks.)
 
 For a self-contained testnet demo that doesn't depend on a real Aave market having a
 liquidatable position (see [Live testnet demo](#live-testnet-demo-sepolia) above), deploy the
@@ -159,6 +256,7 @@ mock Aave surface alongside `AaveLiquidator` instead:
 
 ```shell
 OWNER=<owner_address> \
+  RISC0_VERIFIER=0x925d8331ddc0a1F0d96E68CF073DFE1d92b69187 \
   forge script script/DeployMockDemo.s.sol:DeployMockDemo --rpc-url <rpc_url> --private-key <key> --broadcast
 ```
 

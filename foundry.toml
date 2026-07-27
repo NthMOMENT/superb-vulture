@@ -6,6 +6,7 @@ remappings = [
     "openzeppelin-contracts/=lib/openzeppelin-contracts/",
     "aave-v3-core/=lib/aave-v3-core/",
     "forge-std/=lib/forge-std/src/",
+    "risc0-ethereum/=lib/risc0-ethereum/contracts/src/",
 ]
 
 # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
