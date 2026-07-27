@@ -8,8 +8,9 @@ below.
 **Status:** contracts, ZK circuit, and Python agent are built and tested (21 Foundry tests +
 independent cross-checks of the circuit's hash math); the full ZK-gated stack is deployed and
 wired correctly on Sepolia (see [Live testnet demo](#live-testnet-demo-sepolia)). Still open: a
-real Groth16 proof (dev-mode-only so far — needs Docker/Bonsai), the actual KeeperHub-triggered
-transaction against this deployment, and the demo video.
+real Groth16 proof (dev-mode-only so far — real proving runs via `risc0-zkvm`'s native CUDA
+feature on a GPU box, no Docker involved), the actual KeeperHub-triggered transaction against
+this deployment, and the demo video.
 
 ## Contracts
 
@@ -80,11 +81,20 @@ layer here isn't a stronger safety property than that, it's what actually gets e
 `test/MaatVerifier.t.sol` for the adversarial cases (mismatched position hash, non-unique,
 stale snapshot, and the double-liquidation race itself).
 
-**Getting an on-chain-verifiable proof requires Docker (for RISC Zero's local
-`stark2snark` Groth16 step) or Bonsai** — this dev machine has neither, so proofs generated here
-are dev-mode/Composite-receipt only (see `circuits/rule1-liquidation-uniqueness/host`, which
-warns loudly via `receipt_kind` when a proof isn't real Groth16). Real proving for the actual
-demo transaction runs on a RunPod RTX 4090 box (Docker + CUDA).
+**Getting an on-chain-verifiable proof means Groth16, not raw STARK.** RISC Zero has no on-chain
+(EVM) verifier for succinct/STARK receipts — verifying a STARK natively in Solidity would mean
+implementing FRI/polynomial-commitment checks in the EVM, which is impractical at any reasonable
+gas cost; Groth16 wrapping exists specifically so on-chain verification is 3 cheap pairing-
+precompile calls instead. `MaatVerifier` targets RISC Zero's real Groth16 verifier router, so
+that's the receipt kind that has to be produced.
+
+Locally that step normally needs Docker (RISC Zero's `stark2snark` container) or Bonsai — this
+dev machine has neither, so proofs generated here are dev-mode/Composite-receipt only (see
+`circuits/rule1-liquidation-uniqueness/host`, which warns loudly via `receipt_kind` when a proof
+isn't real Groth16). Real proving instead uses `risc0-zkvm`'s native `cuda` feature (`host/Cargo.toml`;
+`cargo build --release --features cuda`), which drives the Groth16 wrapping directly via
+`risc0-groth16-sys`/GPU with no Docker at all — just an NVIDIA GPU, CUDA toolkit, and
+`rzup install risc0-groth16`. Run on a RunPod RTX 4090 box for the actual demo transaction.
 
 ## KeeperHub integration
 
@@ -144,8 +154,9 @@ deployment.
    initial demo run).
 3. Generate the ZK proof for the position — `python agent/liquidator_agent.py --demo --dry-run`
    prints the exact `seal`/`journal` to pass into the next step (see
-   [Python agent](#python-agent) below). A real (Groth16, on-chain-verifiable) proof needs
-   Docker or Bonsai, not just dev mode — see [ZK uniqueness layer](#zk-uniqueness-layer-maat-rule-1).
+   [Python agent](#python-agent) below). A real (Groth16, on-chain-verifiable) proof needs the
+   `cuda` build on a GPU box, not just dev mode — see
+   [ZK uniqueness layer](#zk-uniqueness-layer-maat-rule-1).
 4. Add a **Web3** action node connected to the trigger:
    - Network: Sepolia
    - Contract address: `0x7989920E2E39De0A760087B214c3f3ba731a2FfC` (`AaveLiquidator`)

@@ -3,6 +3,12 @@ name = "host"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Native CUDA Groth16 wrapping (risc0-groth16-sys), no Docker required — needs an NVIDIA GPU +
+# CUDA toolkit, plus the risc0-groth16 rzup component: `rzup install risc0-groth16`.
+# Build with: cargo build --release --features cuda
+cuda = ["risc0-zkvm/cuda"]
+
 [dependencies]
 methods = { path = "../methods" }
 risc0-zkvm = { version = "^3.0.6" }
